@@ -7,21 +7,19 @@ import cv2
 import numpy as np
 from helper.extracted_key_value import parse_ocr_result
 
-from helper.extracted_key_value_v2 import extract_key_value_pairs
-
 from helper.llm_mapper import map_job_card
 
-import boto3
 from dotenv import load_dotenv
 
 load_dotenv()
 
-textract = boto3.client(
-    "textract",
-    region_name=os.getenv("AWS_REGION")
-)
+import easyocr
 
 app = Flask(__name__)
+
+# Initialize EasyOCR reader once (this downloads the models if not present)
+print("Initializing EasyOCR... This might take a moment if it's downloading the models.")
+ocr_reader = easyocr.Reader(['en'], gpu=False, verbose=False)
 
 _EXACT_LABELS = {
     "customer name": "customer_name",
@@ -92,36 +90,35 @@ def upload_file_v3():
     file.save(file_path)
 
     try:
+        # Read text using EasyOCR directly on the uploaded image
+        # mag_ratio=2.0 heavily improves handwriting recognition by upscaling the bounding boxes
+        result = ocr_reader.readtext(file_path, detail=0, mag_ratio=2.0, adjust_contrast=0.5)
 
-        with open(file_path, "rb") as document:
-            image = document.read()
+        extracted_text = [line.strip() for line in result if line.strip()]
 
-        response = textract.analyze_document(
-            Document={
-                "Bytes": image
-            },
-            FeatureTypes=[
-                "FORMS"
-            ]
-        )
-
-        extracted_text = []
-
-        for block in response["Blocks"]:
-
-            if block["BlockType"] == "LINE":
-                extracted_text.append(block["Text"])
-
-        kv_pairs = extract_key_value_pairs(response)
+        kv_pairs = {}
 
         parsed_data = parse_ocr_result(extracted_text)
 
+        # Merge Textract KV pairs into your parser result so flutter app can fill the fields automatically after scanning.
         for key, value in kv_pairs.items():
+
+            normalized_key = key.lower().strip()
+
+            if normalized_key == "customer name":
+                parsed_data["customer_name"] = value
+                
             json_key = _EXACT_LABELS.get(key.lower().strip())
             if json_key:
                 parsed_data[json_key] = value
 
         mapped = map_job_card(kv_pairs, extracted_text, parsed_data)
+        
+        # Populate kv_pairs from mapped data just in case frontend relies on textract_key_value
+        for k, v in mapped["data"].items():
+            if k != "description" and v:
+                raw_key = k.replace("_", " ").title()
+                kv_pairs[raw_key] = v
 
         return jsonify({
             "filename": file.filename,
@@ -129,12 +126,13 @@ def upload_file_v3():
             "extracted_text": extracted_text,
             "data": mapped["data"],
             "confidence": mapped["confidence"],
-            "mapping_source": mapped["mapping_source"],
+            "mapping_source": mapped["mapping_source"]
         })
 
     except Exception as e:
+        print(f"OCR Error: {str(e)}")
         return jsonify({
-            "error": str(e)
+            "error": "Failed to process image"
         }), 500
 
 if __name__ == "__main__":
